@@ -81,6 +81,11 @@ class LeggedRobot(BaseTask):
 		if not self.headless:
 			self.set_camera(self.cfg.viewer.pos, self.cfg.viewer.lookat)
 		self.df_imit = pd.read_csv(path_to_imitation_data, parse_dates=False)
+		df_imit_rows = len(self.df_imit.index)
+		if df_imit_rows > 1:
+			self.max_episode_length = df_imit_rows - 1
+			self.max_episode_length_s = self.max_episode_length * self.dt
+			self.cfg.env.episode_length_s = self.max_episode_length_s
 		self._init_buffers()
 		self._prepare_reward_function()
 		self.init_done = True
@@ -641,40 +646,84 @@ class LeggedRobot(BaseTask):
 			self._push_robots()
 
 	def _sample_imitation_commands(self, env_ids):
-			# Only process if there are environments to resample
-			if len(env_ids) == 0:
-				return
-			
-			if self.cfg.asset.name == 'cassie': #Humanoid:
-				index_array = self.imitation_index[env_ids].detach().cpu().numpy().astype(int)
-				self.commands[env_ids, 0] = torch.tensor([self.df_imit.iloc[idx, 12] for idx in index_array], dtype=torch.float32, device=self.device)
-				self.commands[env_ids, 1] = torch.tensor([self.df_imit.iloc[idx, 13] for idx in index_array], dtype=torch.float32, device=self.device)
-				if self.cfg.commands.heading_command:
-					self.commands[env_ids, 3] = torch_rand_float(self.command_ranges["heading"][0], self.command_ranges["heading"][1], (len(env_ids), 1), device=self.device).squeeze(1)
-				else:
-					self.commands[env_ids, 2] = torch.tensor([self.df_imit.iloc[idx, 14] for idx in index_array], dtype=torch.float32, device=self.device)
-			else:
-				index_array = self.imitation_index[env_ids].detach().cpu().numpy().astype(int)
-				# Add random offsets to imitation commands
-				# X velocity: add offset [-1.0, 1.0], clamped to [0.0, 3.0]
-				random_offset_x = torch_rand_float(-1.0, 1.0, (len(env_ids), 1), device=self.device).squeeze(1)
-				# Y velocity: add offset [-0.1, 0.1], clamped to [-0.1, 0.1]
-				random_offset_y = torch_rand_float(-0.1, 0.1, (len(env_ids), 1), device=self.device).squeeze(1)
-				
-				base_cmd_x = torch.tensor([self.df_imit.iloc[idx, 18] for idx in index_array], dtype=torch.float32, device=self.device)
-				base_cmd_y = torch.tensor([self.df_imit.iloc[idx, 19] for idx in index_array], dtype=torch.float32, device=self.device)
-				
-				self.commands[env_ids, 0] = torch.clamp(base_cmd_x + random_offset_x, 0.0, 3.0)
-				self.commands[env_ids, 1] = torch.clamp(base_cmd_y + random_offset_y, -0.1, 0.1)
-				
-				if self.cfg.commands.heading_command:
-					self.commands[env_ids, 3] = torch_rand_float(self.command_ranges["heading"][0], self.command_ranges["heading"][1], (len(env_ids), 1), device=self.device).squeeze(1)
-				else:
-					# Yaw command: randomly sample from [-1.5, 1.5]
-					self.commands[env_ids, 2] = torch_rand_float(self.command_ranges["ang_vel_yaw"][0], self.command_ranges["ang_vel_yaw"][1], (len(env_ids), 1), device=self.device).squeeze(1)
+		# Only process if there are environments to resample
+		if len(env_ids) == 0:
+			return
 
-				# set small commands to zero
-				self.commands[env_ids, :2] *= (torch.norm(self.commands[env_ids, :2], dim=1) > 0.1).unsqueeze(1)
+		indices = self.imitation_index[env_ids].long()
+
+		if self.cfg.asset.name == 'cassie':  # Humanoid
+			if hasattr(self, "df_imit_tensor"):
+				cmd_x = self.df_imit_tensor[indices, 12]
+				cmd_y = self.df_imit_tensor[indices, 13]
+				cmd_yaw = self.df_imit_tensor[indices, 14]
+			else:
+				index_array = indices.detach().cpu().numpy().astype(int)
+				cmd_x = torch.as_tensor(
+					self.df_imit.iloc[index_array, 12].to_numpy(dtype=np.float32),
+					device=self.device,
+				)
+				cmd_y = torch.as_tensor(
+					self.df_imit.iloc[index_array, 13].to_numpy(dtype=np.float32),
+					device=self.device,
+				)
+				cmd_yaw = torch.as_tensor(
+					self.df_imit.iloc[index_array, 14].to_numpy(dtype=np.float32),
+					device=self.device,
+				)
+
+			self.commands[env_ids, 0] = cmd_x
+			self.commands[env_ids, 1] = cmd_y
+			if self.cfg.commands.heading_command:
+				self.commands[env_ids, 3] = torch_rand_float(
+					self.command_ranges["heading"][0],
+					self.command_ranges["heading"][1],
+					(len(env_ids), 1),
+					device=self.device,
+				).squeeze(1)
+			else:
+				self.commands[env_ids, 2] = cmd_yaw
+			return
+
+		# Add random offsets to imitation commands
+		random_offset_x = torch_rand_float(-1.0, 1.0, (len(env_ids), 1), device=self.device).squeeze(1)
+		random_offset_y = torch_rand_float(-0.1, 0.1, (len(env_ids), 1), device=self.device).squeeze(1)
+
+		if hasattr(self, "df_imit_tensor"):
+			base_cmd_x = self.df_imit_tensor[indices, 18]
+			base_cmd_y = self.df_imit_tensor[indices, 19]
+		else:
+			index_array = indices.detach().cpu().numpy().astype(int)
+			base_cmd_x = torch.as_tensor(
+				self.df_imit.iloc[index_array, 18].to_numpy(dtype=np.float32),
+				device=self.device,
+			)
+			base_cmd_y = torch.as_tensor(
+				self.df_imit.iloc[index_array, 19].to_numpy(dtype=np.float32),
+				device=self.device,
+			)
+
+		self.commands[env_ids, 0] = torch.clamp(base_cmd_x + random_offset_x, 0.0, 3.0)
+		self.commands[env_ids, 1] = torch.clamp(base_cmd_y + random_offset_y, -0.1, 0.1)
+
+		if self.cfg.commands.heading_command:
+			self.commands[env_ids, 3] = torch_rand_float(
+				self.command_ranges["heading"][0],
+				self.command_ranges["heading"][1],
+				(len(env_ids), 1),
+				device=self.device,
+			).squeeze(1)
+		else:
+			# Yaw command: randomly sample from [-1.5, 1.5]
+			self.commands[env_ids, 2] = torch_rand_float(
+				self.command_ranges["ang_vel_yaw"][0],
+				self.command_ranges["ang_vel_yaw"][1],
+				(len(env_ids), 1),
+				device=self.device,
+			).squeeze(1)
+
+		# set small commands to zero
+		self.commands[env_ids, :2] *= (torch.norm(self.commands[env_ids, :2], dim=1) > 0.1).unsqueeze(1)
 
 	def _resample_commands(self, env_ids):
 		# print(env_ids)
